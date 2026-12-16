@@ -1,0 +1,66 @@
+name: MSVC LTCG (#489)
+
+on:
+  push:
+    branches: [msvc-ltcg-489]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ltcg:
+    name: ${{ matrix.variant }}
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [base, translated, translated-iter, ipo-off]
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - name: apply variant
+      run: |
+        python .github/ltcg489.py patch ${{ matrix.variant }}
+        git diff --ignore-cr-at-eol
+    - name: build
+      id: build
+      run: |
+        args=(-C cmake.define.GENERATE_STUBS=OFF)
+        if [ "${{ matrix.variant }}" = ipo-off ]; then
+          args+=(-C cmake.define.CMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF)
+        fi
+        python -m pip install -v . "${args[@]}" 2>&1 | tee build.log
+        python -m pip install numpy pytest
+    - name: compiler and flags
+      run: |
+        {
+          echo "### ${{ matrix.variant }}"
+          echo '```'
+          grep -m1 'CXX compiler identification' build.log || echo 'compiler version not found'
+          echo "command lines with /GL: $(grep -c ' /GL ' build.log || true)"
+          echo "command lines with /LTCG: $(grep -c '/LTCG' build.log || true)"
+          echo '```'
+        } | tee -a "$GITHUB_STEP_SUMMARY"
+    - name: cell images
+      run: |
+        python -I .github/ltcg489.py check 2>&1 | tee images.txt
+    - name: test suite
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      run: |
+        python -m pytest tests -p no:cacheprovider -rf 2>&1 | tee tests.txt
+    - name: summary
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      run: |
+        {
+          echo '```'
+          cat images.txt
+          grep -E '^FAILED|passed|failed|error' tests.txt || true
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
