@@ -8,14 +8,20 @@ on:
 permissions:
   contents: read
 
+env:
+  TOOLSET: "14.51"
+  # commit on which the bug was first seen
+  OLD_COMMIT: 33604c1f31e9e82bbb4b1fffa62b5707176c1884
+
 jobs:
   ltcg:
-    name: ${{ matrix.variant }}
+    name: ${{ matrix.source }} ${{ matrix.variant }}
     runs-on: windows-2025-vs2026
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
+        source: [new, old]
         variant: [base, translated, translated-iter, ipo-off]
     defaults:
       run:
@@ -25,9 +31,32 @@ jobs:
     - uses: actions/setup-python@v5
       with:
         python-version: "3.12"
-    - name: apply variant
+    - name: install MSVC toolset
+      shell: pwsh
       run: |
-        python .github/ltcg489.py patch ${{ matrix.variant }}
+        $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+        $setup = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
+        $setupArgs = "modify --installPath `"$vs`" --add Microsoft.VisualStudio.Component.VC.$env:TOOLSET.x86.x64 --quiet --norestart --nocache"
+        $p = Start-Process -FilePath $setup -ArgumentList $setupArgs -Wait -PassThru
+        Write-Host "installer exit code: $($p.ExitCode)"
+        $dirs = Get-ChildItem "$vs\VC\Tools\MSVC" -Directory
+        Write-Host "toolsets: $($dirs.Name -join ', ')"
+        $dir = $dirs | Where-Object { $_.Name -like "$env:TOOLSET.*" -and (Test-Path "$($_.FullName)\bin\Hostx64\x64\cl.exe") } |
+          Sort-Object { [version]$_.Name } | Select-Object -Last 1
+        if (-not $dir) { Write-Host "::error::MSVC $env:TOOLSET is not installed"; exit 1 }
+        # MSBuild reads VCToolsVersion from the environment
+        "VCToolsVersion=$($dir.Name)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+        exit 0
+    - name: prepare source
+      run: |
+        mkdir -p "$RUNNER_TEMP/out"
+        cp .github/ltcg489.py "$RUNNER_TEMP/out/"
+        if [ "${{ matrix.source }}" = old ]; then
+          git fetch -q --depth 1 origin "$OLD_COMMIT"
+          git checkout -q --detach FETCH_HEAD
+        fi
+        git log -1 --oneline
+        python "$RUNNER_TEMP/out/ltcg489.py" patch ${{ matrix.variant }}
         git diff --ignore-cr-at-eol
     - name: build
       id: build
@@ -36,31 +65,41 @@ jobs:
         if [ "${{ matrix.variant }}" = ipo-off ]; then
           args+=(-C cmake.define.CMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF)
         fi
-        python -m pip install -v . "${args[@]}" 2>&1 | tee build.log
+        python -m pip install -v . "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/out/build.log"
         python -m pip install numpy pytest
     - name: compiler and flags
       run: |
+        log="$RUNNER_TEMP/out/build.log"
         {
-          echo "### ${{ matrix.variant }}"
+          echo "### ${{ matrix.source }} ${{ matrix.variant }}"
           echo '```'
-          grep -m1 'CXX compiler identification' build.log || echo 'compiler version not found'
-          echo "command lines with /GL: $(grep -c ' /GL ' build.log || true)"
-          echo "command lines with /LTCG: $(grep -c '/LTCG' build.log || true)"
+          grep -m1 'CXX compiler identification' "$log" || echo 'compiler version not found'
+          echo "toolset: $VCToolsVersion"
+          echo "command lines with /GL: $(grep -c ' /GL ' "$log" || true)"
+          echo "command lines with /LTCG: $(grep -c '/LTCG' "$log" || true)"
           echo '```'
         } | tee -a "$GITHUB_STEP_SUMMARY"
+        # 14.51 -> 19.51; a run with any other compiler is meaningless
+        if ! grep -q "CXX compiler identification is MSVC 19.${TOOLSET#14.}\." "$log"; then
+          echo "::error::built with a different compiler than MSVC $TOOLSET"
+          exit 1
+        fi
+        echo "::notice::$(grep -m1 -o 'MSVC 19[0-9.]*' "$log"), /GL lines: $(grep -c ' /GL ' "$log" || true)"
     - name: cell images
       run: |
-        python -I .github/ltcg489.py check 2>&1 | tee images.txt
+        python -I "$RUNNER_TEMP/out/ltcg489.py" check 2>&1 | tee "$RUNNER_TEMP/out/images.txt"
     - name: test suite
       if: ${{ !cancelled() && steps.build.outcome == 'success' }}
       run: |
-        python -m pytest tests -p no:cacheprovider -rf 2>&1 | tee tests.txt
+        python -m pytest tests -p no:cacheprovider -rf 2>&1 | tee "$RUNNER_TEMP/out/tests.txt"
     - name: summary
       if: ${{ !cancelled() && steps.build.outcome == 'success' }}
       run: |
+        cd "$RUNNER_TEMP/out"
         {
           echo '```'
-          cat images.txt
+          cat images.txt || true
           grep -E '^FAILED|passed|failed|error' tests.txt || true
           echo '```'
         } >> "$GITHUB_STEP_SUMMARY"
+        echo "::notice::$(tr '\r\n' '  ' < images.txt) $(grep -E '[0-9]+ (passed|failed)' tests.txt | tail -1)"
